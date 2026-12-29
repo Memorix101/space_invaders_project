@@ -1,717 +1,478 @@
-#include "util.h"
+/*
+** Space Invaders for the Sega Saturn (Jo Engine), same game as the SDL2 version.
+**
+** The SDL2 version runs in 640x480, the Saturn in 320x240: all the sizes, positions and speeds are halved.
+** The coordinates are in pixels from the top left corner of the screen, as with SDL.
+** The SH-2 has no FPU: no float here, the positions with a fraction are jo_fixed (16.16).
+*/
 #include <jo/jo.h>
-#include <stdio.h>
 
-float Timestep = 0;
-float lastdelta = 0;
-float curTime = 0;
+#define FPS                     60
+/* Speed in pixels per second to pixels per frame (computed by the compiler) */
+#define SPEED(PIXELS)           JO_FLOAT_TO_FIXED((PIXELS) / (float)FPS)
 
-struct player_t {
-  struct rect hitbox;
-  struct vector2 pos;
-  int tex;
-  int alive; //bool
-};
+#define SPLASH_FRAMES           (2 * FPS)
 
-struct bullet_t
+#define ENEMY_COLUMNS           10
+#define ENEMY_ROWS              4
+#define MAX_ENEMIES             (ENEMY_COLUMNS * ENEMY_ROWS)
+#define ENEMY_SIZE              16
+#define ENEMY_SPACING           20
+#define ENEMY_FRAMES            4
+#define ENEMY_FRAME_TIME        (FPS / 15)
+#define ENEMY_SPEED             SPEED(75)
+/* The 40 enemies move together: from their start position, they go back and forth between these offsets */
+#define FORMATION_MIN           ENEMY_SIZE
+#define FORMATION_MAX           (JO_TV_WIDTH - ENEMY_SIZE - (ENEMY_COLUMNS + 1) * ENEMY_SPACING - ENEMY_SPACING)
+
+#define MAX_BULLETS             50
+#define BULLET_WIDTH            3
+#define BULLET_HEIGHT           18
+#define MAX_ENEMY_BULLETS       100
+#define ENEMY_BULLET_SIZE       5
+#define BULLET_SPEED            SPEED(175)
+
+#define PLAYER_WIDTH            14
+#define PLAYER_HEIGHT           11
+#define PLAYER_Y                (JO_TV_HEIGHT - 30 - PLAYER_HEIGHT / 2)
+#define PLAYER_START_X          jo_int2fixed((JO_TV_WIDTH - PLAYER_WIDTH) / 2)
+#define PLAYER_MAX_X            jo_int2fixed(JO_TV_WIDTH - PLAYER_WIDTH)
+#define PLAYER_SPEED            SPEED(125)
+
+#define MAX_EXPLOSIONS          16
+#define EXPLOSION_SIZE          64
+#define EXPLOSION_FRAMES        16
+#define EXPLOSION_FRAME_TIME    (FPS / 30)
+
+#define SCORE_DIGITS            4
+#define SCORE_X                 (JO_TV_WIDTH - 10 - SCORE_DIGITS * 8)
+#define SCORE_Y                 10
+
+/* The track 1 is the data of the game: track1.wav is the track 2 of the CD (see game.cue) */
+#define MUSIC_TRACK             2
+
+/* Depth of the sprites: the smaller ones are in front */
+enum
 {
-  struct rect hitbox;
-  struct vector2 pos;
-  int tex;
+    Z_SCORE = 100,
+    Z_MESSAGE,
+    Z_PLAYER,
+    Z_ENEMY_BULLET,
+    Z_BULLET,
+    Z_ENEMY,
+    Z_EXPLOSION
 };
 
-struct enemy_bullet_t
+/* One channel per sound: a new shot doesn't cut an explosion */
+enum
 {
-  struct rect hitbox;
-  struct vector2 pos;
-  int tex;
+    CHANNEL_EXPLOSION,
+    CHANNEL_BLASTER,
+    CHANNEL_PUSHER
 };
 
-struct explo_t
+typedef struct
 {
-  struct vector2 pos;
-  struct rect rect;
-  struct rect size;
-  int tex;
-  int animationFinished; //bool
-  float currentFrame_ex;
-};
+    bool        alive;
+    int         start_x;
+    int         y;
+    int         shoot_timer;    /* frames since the last shot */
+    int         shoot_time;     /* frames between 2 shots */
+}               enemy_t;
 
-struct enemy_t {
-  struct rect hitbox;
-  struct vector2 pos;
-  struct rect rect;
-  int tex;
-  int goLeft; //bool
-  int startPos;
-  int rowPosID;
-  int alive; //bool
-  float shootTimer;
-  int shoot; //bool
-  float shootTimeLimit;
-  float currentFrame;
-};
-
-//player
-#define MAX_BULLETS 50
-struct player_t player;
-int p_move;
-
-//enemy
-#define MAX_ENEMY_BULLETS 100
-#define MAX_ENEMIES 10
-struct enemy_t *enemy[MAX_ENEMIES] = { NULL };
-int enemies_killed = MAX_ENEMIES;
-
-//stuff
-struct bullet_t *bullets[MAX_BULLETS] = { NULL };
-struct enemy_bullet_t * enemy_bullets[MAX_ENEMY_BULLETS] = { NULL };
-#define MAX_EXPLO 100
-struct explo_t *explo[MAX_EXPLO] = { NULL };
-int rowCount = 0;
-int itemCount = 0;
-int lastTick;
-int gameover = 0;
-int dead_enemies = 0;
-
-char textBuffer[64];
-int score = 0;
-
-int start_game = 0; //bool
-float gameSessionTime = 0.f; // time since start
-
-static jo_sound blaster;
-static jo_sound pusher;
-static jo_sound explode1;
-static jo_sound music;
-
-static int enemy_tex;
-static int player_tex;
-static int bullet_tex;
-static int enemy_bullet_tex;
-static int explo_tex;
-static int fmg_splash;
-static int space_tex;
-static int ui_win_tex;
-static int ui_gameover_tex;
-//static int fontTex;
-
-int anim_invader;
-int anim_explo;
-
-/* preset stuff */
-struct rect std_res;
-struct rect r1;
-struct vector2 vz;
-struct rect rc;
-struct vector2 textpos;
-struct vector2 ctextpos;
-
-void preload_assets(void)
+/* Fixed tables instead of malloc() and free() during the game */
+typedef struct
 {
-  fmg_splash = jo_sprite_add_tga(JO_ROOT_DIR, "FMG.TGA", NULL);
-  space_tex = jo_sprite_add_tga(JO_ROOT_DIR, "SPACE.TGA", NULL);
-  ui_win_tex = jo_sprite_add_tga(JO_ROOT_DIR, "WIN.TGA", JO_COLOR_Green);
-  ui_gameover_tex = jo_sprite_add_tga(JO_ROOT_DIR, "GAMEOVER.TGA", JO_COLOR_Green);
-  enemy_bullet_tex = jo_sprite_add_tga(JO_ROOT_DIR, "EBULLET.TGA", JO_COLOR_Transparent);
+    bool        used;
+    int         x;
+    jo_fixed    y;
+}               bullet_t;
 
-  //anim invaders
-  enemy_tex = jo_sprite_add_image_pack("INVADER", "INV.TEX", JO_COLOR_Green);
-	anim_invader = jo_create_sprite_anim(enemy_tex, 4, 10);
-	jo_start_sprite_anim_loop(anim_invader);
+typedef struct
+{
+    bool        used;
+    int         x;
+    int         y;
+    int         timer;
+}               explosion_t;
 
-  //anim explode
-/*explo_tex = jo_sprite_add_image_pack("EXPLODE", "EXPLO.TEX", JO_COLOR_Green);
-  anim_explo = jo_create_sprite_anim(explo_tex, 16, 30);
-  jo_start_sprite_anim(anim_explo);
+static enemy_t      enemies[MAX_ENEMIES];
+static bullet_t     bullets[MAX_BULLETS];
+static bullet_t     enemy_bullets[MAX_ENEMY_BULLETS];
+static explosion_t  explosions[MAX_EXPLOSIONS];
+
+static int          enemies_left;
+static jo_fixed     formation_x;
+static bool         formation_goes_left;
+static int          animation_timer;
+
+static jo_fixed     player_x;
+static bool         player_alive;
+static int          score;
+static int          splash_timer = 0;
+static bool         game_started = false;
+
+static jo_img       space_img;
+static int          enemy_sprite;
+static int          explosion_sprite;
+static int          player_sprite;
+static int          bullet_sprite;
+static int          enemy_bullet_sprite;
+static int          win_sprite;
+static int          gameover_sprite;
+static int          score_sprite;
+static int          digit_sprite;
+
+static jo_sound     blaster;
+static jo_sound     pusher;
+static jo_sound     boom;
+
+/*
+** Assets
 */
 
-  bullet_tex = jo_sprite_add_tga(JO_ROOT_DIR, "BULLET.TGA", JO_COLOR_Transparent);
-  player_tex = jo_sprite_add_tga(JO_ROOT_DIR, "PLAYER.TGA", JO_COLOR_Transparent);
-  explo_tex = jo_sprite_add_tga(JO_ROOT_DIR, "EXPLO16.TGA", JO_COLOR_Green);
-  //fontTex = jo_sprite_add_tga(JO_ROOT_DIR, "SPACE3.TGA", NULL);
-
-  jo_audio_load_pcm("BLASTER.PCM", JoSoundStereo8Bit, &blaster);
-  jo_audio_load_pcm("PUSHER.PCM", JoSoundStereo8Bit, &pusher);
-  jo_audio_load_pcm("EXPLO1.PCM", JoSoundMono16Bit, &explode1);
+static int          load_sprite(const char * const filename)
+{
+    return jo_sprite_add_tga(JO_ROOT_DIR, filename, JO_COLOR_Transparent);
 }
 
-void play_music(void)
+/* The frames of an animation, side by side in the picture. Returns the first one, the others follow */
+static int          load_frames(const char * const filename, const int width, const int height, const int count)
 {
-  static int is_cd_playing = 0;
-  if (!is_cd_playing)
-  {
-    /* The first two tracks in this demo are reserved so the first audio track is 3.
-    For more details you can open "game.cue" file with a notepad */
-    jo_audio_play_cd_track(3, 3, true);
-    is_cd_playing = true;
-  }
-  else
-  {
-    jo_audio_stop_cd();
-    is_cd_playing = false;
-  }
+    jo_tile         tiles[EXPLOSION_FRAMES];
+    int             i;
+
+    for (i = 0; i < count; ++i)
+    {
+        tiles[i].x = i * width;
+        tiles[i].y = 0;
+        tiles[i].width = width;
+        tiles[i].height = height;
+    }
+    return jo_sprite_add_tga_tileset(JO_ROOT_DIR, filename, JO_COLOR_Transparent, tiles, count);
+}
+
+static void         load_assets(void)
+{
+    /* The full screen pictures go to the VDP2: as sprites, 3 of them already fill the memory of the VDP1 */
+    jo_set_background_tga(JO_ROOT_DIR, "SPLASH.TGA", JO_COLOR_Transparent);
+    space_img.data = JO_NULL;
+    jo_tga_loader(&space_img, JO_ROOT_DIR, "BG.TGA", JO_COLOR_Transparent);
+
+    enemy_sprite = load_frames("INVADERS.TGA", ENEMY_SIZE, ENEMY_SIZE, ENEMY_FRAMES);
+    explosion_sprite = load_frames("BOOM.TGA", EXPLOSION_SIZE, EXPLOSION_SIZE, EXPLOSION_FRAMES);
+    digit_sprite = load_frames("DIGITS.TGA", 8, 12, 10);
+    score_sprite = load_sprite("SCORE.TGA");
+    player_sprite = load_sprite("SHIP.TGA");
+    bullet_sprite = load_sprite("SHOT.TGA");
+    enemy_bullet_sprite = load_sprite("ESHOT.TGA");
+    win_sprite = load_sprite("WINUI.TGA");
+    gameover_sprite = load_sprite("OVERUI.TGA");
+
+    jo_audio_load_wav("BLASTER.WAV", &blaster);
+    jo_audio_load_wav("PUSHER.WAV", &pusher);
+    jo_audio_load_wav("BOOM.WAV", &boom);
 }
 
 /*
-Enemy Bullets
+** Bullets (player and enemies)
 */
 
-void addEnemyBullet(float x, float y)
+static void         add_bullet(bullet_t * const list, const int max, const int x, const int y)
 {
-  int found = -1;
-  int i;
-  for (i = 0; i < MAX_ENEMY_BULLETS; i++)
-  {
-    if (enemy_bullets[i] == NULL)
+    int             i;
+
+    for (i = 0; i < max; ++i)
     {
-      found = i;
-      break;
+        if (list[i].used)
+            continue;
+        list[i].used = true;
+        list[i].x = x;
+        list[i].y = jo_int2fixed(y);
+        return;
     }
-  }
-
-  if (found >= 0)
-  {
-    //printf("Pew Pew!");
-    int i = found;
-    enemy_bullets[i] = malloc(sizeof *enemy_bullets[i]);
-    enemy_bullets[i]->tex = enemy_bullet_tex;
-    enemy_bullets[i]->pos.x = x;
-    enemy_bullets[i]->pos.y = y;
-    enemy_bullets[i]->hitbox.w = 12;
-    enemy_bullets[i]->hitbox.h = 12;
-  }
 }
 
-void removeEnemyBullet(int i)
+static void         move_bullets(bullet_t * const list, const int max, const jo_fixed speed)
 {
-  if (enemy_bullets[i])
-  {
-    free(enemy_bullets[i]);
-    enemy_bullets[i] = NULL;
-  }
-}
-void updateEnemyBullet()
-{
-  int i;
-  for (i = 0; i < MAX_ENEMY_BULLETS; i++) if (enemy_bullets[i])
-  {
-    enemy_bullets[i]->pos.y += 5;
+    int             i;
+    int             y;
 
-    if (enemy_bullets[i]->pos.y >= 160)
+    for (i = 0; i < max; ++i)
     {
-      removeEnemyBullet(i);
+        if (!list[i].used)
+            continue;
+        list[i].y += speed;
+        y = jo_fixed2int(list[i].y);
+        if (y <= 0 || y >= JO_TV_HEIGHT - ENEMY_BULLET_SIZE)
+            list[i].used = false;
     }
-  }
 }
 
-void drawEnemyBullet()
+static void         draw_bullets(const bullet_t * const list, const int max, const int sprite, const int z)
 {
-  int i;
-  for (i = 0; i < MAX_ENEMY_BULLETS; i++) if (enemy_bullets[i])
-  {
-    //draw_sprite(enemy_bullets[i]->tex, enemy_bullets[i]->pos, enemy_bullets[i]->hitbox);
-    jo_sprite_draw3D(enemy_bullets[i]->tex, enemy_bullets[i]->pos.x, enemy_bullets[i]->pos.y, 500);
-  }
+    int             i;
+
+    for (i = 0; i < max; ++i)
+        if (list[i].used)
+            jo_sprite_draw3D2(sprite, list[i].x, jo_fixed2int(list[i].y), z);
 }
 
 /*
-Enemies
+** Enemies
 */
 
-void addEnemy()
+static __jo_force_inline int    enemy_x(const enemy_t * const enemy)
 {
-  int found = -1;
-  int i;
-  for (i = 0; i < MAX_ENEMIES; i++)
-  {
-    if (enemy[i] == NULL)
-    {
-      found = i;
-      break;
-    }
-  }
-
-  if (found >= 0)
-  {
-    //printf("GABAAA!!");
-    int i = found;
-    enemy[i] = malloc(sizeof *enemy[i]);
-    enemy[i]->tex = anim_invader;//enemy_tex;
-    enemy[i]->alive = 1;
-    enemy[i]->rect.h = 32;
-    enemy[i]->rect.w = 32;
-    enemy[i]->rect.x = 0;
-    enemy[i]->rect.y = 0;
-    enemy[i]->pos.x = -220 +(itemCount * 40);
-    enemy[i]->pos.y = -120 + (40 * rowCount);
-    enemy[i]->startPos = enemy[i]->pos.x;
-    enemy[i]->rowPosID = 40 * (11 - itemCount);
-    enemy[i]->goLeft = 0;
-    enemy[i]->hitbox.w = 32;
-    enemy[i]->hitbox.h = 32;
-    enemy[i]->hitbox.x = enemy[i]->pos.x;
-    enemy[i]->hitbox.y = enemy[i]->pos.y;
-    enemy[i]->shoot = 0;
-    enemy[i]->shootTimer = 0;
-    enemy[i]->currentFrame = 0;
-    enemy[i]->shootTimeLimit = (rand() % (20 - 3)) + 3; // MAX - MIN + MIN
-  }
+    return enemy->start_x + jo_fixed2int(formation_x);
 }
 
-void initEnemies()
+static void         init_enemies(void)
 {
-  int i;
-  for (i = 0; i < MAX_ENEMIES; i++)
-  {
+    int             i;
 
-    if (i % 5 == 0)
+    for (i = 0; i < MAX_ENEMIES; ++i)
     {
-      //printf("new row");
-      itemCount = 0;
-      rowCount++;
+        enemies[i].alive = true;
+        enemies[i].start_x = (i % ENEMY_COLUMNS + 1) * ENEMY_SPACING;
+        enemies[i].y = (i / ENEMY_COLUMNS + 1) * ENEMY_SPACING;
+        enemies[i].shoot_timer = 0;
+        enemies[i].shoot_time = jo_random_range(3, 19) * FPS;
     }
-
-    itemCount++;
-    addEnemy();
-  }
+    enemies_left = MAX_ENEMIES;
+    formation_x = 0;
+    formation_goes_left = false;
+    animation_timer = 0;
 }
 
-
-void animatorEnemies()
+static void         update_enemies(void)
 {
-  int e;
-  for (e = 0; e < MAX_ENEMIES; e++) if (enemy[e]) {
-    enemy[e]->currentFrame += 10 * Timestep;
-    enemy[e]->rect.x = (int)enemy[e]->currentFrame * 32;
+    int             i;
 
-    if (enemy[e]->currentFrame >= 3)
+    if (++animation_timer >= ENEMY_FRAMES * ENEMY_FRAME_TIME)
+        animation_timer = 0;
+
+    formation_x += formation_goes_left ? -ENEMY_SPEED : ENEMY_SPEED;
+    if (formation_x >= jo_int2fixed(FORMATION_MAX))
+        formation_goes_left = true;
+    else if (formation_x <= jo_int2fixed(FORMATION_MIN))
+        formation_goes_left = false;
+
+    for (i = 0; i < MAX_ENEMIES; ++i)
     {
-      enemy[e]->currentFrame = 0;
+        if (!enemies[i].alive || ++enemies[i].shoot_timer < enemies[i].shoot_time)
+            continue;
+        enemies[i].shoot_timer = 0;
+        add_bullet(enemy_bullets, MAX_ENEMY_BULLETS, enemy_x(&enemies[i]) + ENEMY_SIZE / 2 - 2, enemies[i].y - 2);
+        jo_audio_play_sound_on_channel(&pusher, CHANNEL_PUSHER);
     }
-  }
 }
 
-void updateEnemies()
+static void         draw_enemies(void)
 {
-  animatorEnemies();
+    const int       sprite = enemy_sprite + animation_timer / ENEMY_FRAME_TIME;
+    int             i;
 
-  const int moveSpeed = 3;
-
-  int e;
-  for (e = 0; e < MAX_ENEMIES; e++) if (enemy[e]) {
-    if (enemy[e]->goLeft == 0)
-    {
-      enemy[e]->pos.x += moveSpeed;
-    }
-
-    if (enemy[e]->goLeft == 1)
-    {
-      enemy[e]->pos.x -= moveSpeed;
-    }
-
-  //  if (enemy[e]->pos.x >= 160 - (enemy[e]->rect.w + enemy[e]->rowPosID) && enemy[e]->goLeft == 0)
-   if (enemy[e]->pos.x >= 420 - (enemy[e]->rect.w + enemy[e]->rowPosID) && enemy[e]->goLeft == 0)
-    {
-      enemy[e]->goLeft = 1;
-    }
-
-    if (enemy[e]->pos.x <= enemy[e]->startPos + enemy[e]->rect.w && enemy[e]->goLeft == 1)
-    {
-      enemy[e]->goLeft = 0;
-    }
-
-    enemy[e]->shootTimer += 1 * Timestep/1000;
-
-    //c = enemy[1]->shootTimer += 1 * Timestep;;
-    //printf("%0.8f\n", c);
-
-    if (enemy[e]->shootTimer >= enemy[e]->shootTimeLimit)
-    {
-      enemy[e]->shootTimer = 0;
-      enemy[e]->shoot = 1;
-    }
-    else
-    {
-      enemy[e]->shoot = 0;
-    }
-
-    if (enemy[e]->shoot == 1 && enemy[e]->alive == 1)
-    {
-      addEnemyBullet(enemy[e]->pos.x + enemy[e]->rect.w / 2 - 4, enemy[e]->pos.y - 4);
-      jo_audio_play_sound_on_channel(&pusher, 0);
-    }
-
-    enemy[e]->hitbox.x = enemy[e]->pos.x;
-    enemy[e]->hitbox.y = enemy[e]->pos.y;
-  }
-}
-
-void drawEnemies()
-{
-  int e;
-  for (e = 0; e < MAX_ENEMIES; e++) if (enemy[e]) {
-    if (enemy[e]->alive == 1) {
-      //draw_spritesheet(enemy[e]->tex, enemy[e]->pos, enemy[e]->hitbox, enemy[e]->rect, 128, 32);
-      jo_sprite_draw3D(jo_get_anim_sprite(enemy[e]->tex), enemy[e]->pos.x, enemy[e]->pos.y, 500);
-    }
-  }
+    for (i = 0; i < MAX_ENEMIES; ++i)
+        if (enemies[i].alive)
+            jo_sprite_draw3D2(sprite, enemy_x(&enemies[i]), enemies[i].y, Z_ENEMY);
 }
 
 /*
-Bullet
+** Explosions
 */
 
-void addBullet(float x, float y)
+static void         add_explosion(const int center_x, const int center_y)
 {
-  int found = -1;
-  int i;
-  for (i = 0; i < MAX_BULLETS; i++)
-  {
-    if (bullets[i] == NULL)
+    int             i;
+
+    jo_audio_play_sound_on_channel(&boom, CHANNEL_EXPLOSION);
+    for (i = 0; i < MAX_EXPLOSIONS; ++i)
     {
-      found = i;
-      break;
+        if (explosions[i].used)
+            continue;
+        explosions[i].used = true;
+        explosions[i].x = center_x - EXPLOSION_SIZE / 2;
+        explosions[i].y = center_y - EXPLOSION_SIZE / 2;
+        explosions[i].timer = 0;
+        return;
     }
-  }
-
-  if (found >= 0)
-  {
-    int i = found;
-    bullets[i] = malloc(sizeof *bullets[i]);
-    bullets[i]->tex = bullet_tex;
-    bullets[i]->pos.x = x;
-    bullets[i]->pos.y = y;
-    bullets[i]->hitbox.w = 32;
-    bullets[i]->hitbox.h = 32;
-  }
 }
 
-void removeBullet(int i)
+static void         update_explosions(void)
 {
-  if (bullets[i])
-  {
-    free(bullets[i]);
-    bullets[i] = NULL;
-  }
+    int             i;
+
+    for (i = 0; i < MAX_EXPLOSIONS; ++i)
+        if (explosions[i].used && ++explosions[i].timer >= EXPLOSION_FRAMES * EXPLOSION_FRAME_TIME)
+            explosions[i].used = false;
 }
 
-void updateBullet()
+static void         draw_explosions(void)
 {
-  int i;
-  for (i = 0; i < MAX_BULLETS; i++) if (bullets[i])
-  {
-    bullets[i]->pos.y -= 7;
+    int             i;
 
-    if (bullets[i]->pos.y <= -150)
-    {
-      removeBullet(i);
-    }
-  }
-}
-
-void drawBullet()
-{
-  int i;
-  for (i = 0; i < MAX_BULLETS; i++) if (bullets[i])
-  {
-    //draw_sprite(bullets[i]->tex, bullets[i]->pos, bullets[i]->hitbox);
-      jo_sprite_draw3D(bullets[i]->tex, bullets[i]->pos.x, bullets[i]->pos.y, 500);
-  }
+    for (i = 0; i < MAX_EXPLOSIONS; ++i)
+        if (explosions[i].used)
+            jo_sprite_draw3D2(explosion_sprite + explosions[i].timer / EXPLOSION_FRAME_TIME,
+                              explosions[i].x, explosions[i].y, Z_EXPLOSION);
 }
 
 /*
-Player
+** Player
 */
 
-void initPlayer()
+static void         update_player(void)
 {
-  player.tex = player_tex;
-  player.hitbox.w = 32;
-  player.hitbox.h = 32;
-  p_move = 0;//320 / 2 - player.hitbox.w / 2;
-  player.pos.y = 90;//(240 - 60) - player.hitbox.h / 2;
-  player.hitbox.x = player.pos.x;
-  player.hitbox.y = player.pos.y;
-  player.alive = 1;
-}
-
-void input()
-{
-  //saturn controls
-  if (!jo_is_pad1_available())
-		return ;
+    if (!player_alive || !jo_is_pad1_available())
+        return;
+    if (jo_is_pad1_key_pressed(JO_KEY_RIGHT))
+        player_x += PLAYER_SPEED;
+    else if (jo_is_pad1_key_pressed(JO_KEY_LEFT))
+        player_x -= PLAYER_SPEED;
+    player_x = JO_CLAMP(player_x, 0, PLAYER_MAX_X);
 
     if (jo_is_pad1_key_down(JO_KEY_A))
     {
-      //printf("SHOOT! \r\n");
-      addBullet(player.pos.x + player.hitbox.w / 2 - 15, player.pos.y);
-      jo_audio_play_sound_on_channel(&blaster, 1);
+        add_bullet(bullets, MAX_BULLETS, jo_fixed2int(player_x) + PLAYER_WIDTH / 2 - 1, PLAYER_Y);
+        jo_audio_play_sound_on_channel(&blaster, CHANNEL_BLASTER);
     }
-
-    if (jo_is_pad1_key_pressed(JO_KEY_LEFT)) {
-      //printf("LEFT! \r\n");
-      p_move -= 5;// * Timestep;
-    }
-
-    if (jo_is_pad1_key_pressed(JO_KEY_RIGHT)) {
-      //printf("RIGHT! \r\n");
-      p_move += 5;// * Timestep;
-    }
-}
-
-void updatePlayer()
-{
-  input();
-
-  player.pos.x = p_move;
-
-  player.hitbox.x = player.pos.x;
-  player.hitbox.y = player.pos.y;
-
-  if (player.pos.x <= -160 + player.hitbox.w)
-  {
-    player.pos.x = -160 + player.hitbox.w;
-  }
-  else if (player.pos.x >= 160 - player.hitbox.w)
-  {
-    player.pos.x = 160 - player.hitbox.w;
-  }
 }
 
 /*
-Explosion
+** Rules
 */
 
-void addExplo(float x, float y)
+static __jo_force_inline bool   intersect(const int x1, const int y1, const int w1, const int h1,
+                                          const int x2, const int y2, const int w2, const int h2)
 {
-  int found = -1;
-  int i;
-  for (i = 0; i < MAX_EXPLO; i++)
-  {
-    if (explo[i] == NULL)
+    return x1 < x2 + w2 && x2 < x1 + w1 && y1 < y2 + h2 && y2 < y1 + h1;
+}
+
+static void         check_bullets(void)
+{
+    int             i;
+    int             e;
+    int             y;
+
+    for (i = 0; i < MAX_BULLETS; ++i)
     {
-      found = i;
-      break;
+        if (!bullets[i].used)
+            continue;
+        y = jo_fixed2int(bullets[i].y);
+        for (e = 0; e < MAX_ENEMIES; ++e)
+        {
+            if (!enemies[e].alive || !intersect(bullets[i].x, y, BULLET_WIDTH, BULLET_HEIGHT,
+                                                enemy_x(&enemies[e]), enemies[e].y, ENEMY_SIZE, ENEMY_SIZE))
+                continue;
+            enemies[e].alive = false;
+            bullets[i].used = false;
+            add_explosion(bullets[i].x, y);
+            score += 100;
+            --enemies_left;
+            break;
+        }
     }
-  }
-
-  if (found >= 0)
-  {
-    int i = found;
-    explo[i] = malloc(sizeof *explo[i]);
-    explo[i]->tex = explo_tex;
-    explo[i]->pos.x = x;
-    explo[i]->pos.y = y;
-    explo[i]->rect.w = 32;
-    explo[i]->rect.h = 32;
-    explo[i]->rect.x = 0;
-    explo[i]->rect.y = 0;
-    explo[i]->animationFinished = 0;
-    explo[i]->currentFrame_ex = 0;
-  }
 }
 
-void animatorExplo()
+static void         check_enemy_bullets(void)
 {
-  int e;
-  for (e = 0; e < MAX_EXPLO; e++) if (explo[e]) {
-    explo[e]->currentFrame_ex += 1;
-    explo[e]->rect.x = (int)explo[e]->currentFrame_ex * 32;
+    const int       x = jo_fixed2int(player_x);
+    int             i;
 
-    if (explo[e]->currentFrame_ex >= 16)
+    for (i = 0; i < MAX_ENEMY_BULLETS && player_alive; ++i)
     {
-      explo[e]->animationFinished = 1;
+        if (!enemy_bullets[i].used || !intersect(enemy_bullets[i].x, jo_fixed2int(enemy_bullets[i].y),
+                                                 ENEMY_BULLET_SIZE, ENEMY_BULLET_SIZE,
+                                                 x, PLAYER_Y, PLAYER_WIDTH, PLAYER_HEIGHT))
+            continue;
+        enemy_bullets[i].used = false;
+        player_alive = false;
+        add_explosion(x, PLAYER_Y);
     }
-  }
-
 }
 
-void updateExplo()
+static void         reset(void)
 {
-  animatorExplo();
+    jo_memset(bullets, 0, sizeof(bullets));
+    jo_memset(enemy_bullets, 0, sizeof(enemy_bullets));
+    jo_memset(explosions, 0, sizeof(explosions));
+    init_enemies();
+    player_x = PLAYER_START_X;
+    player_alive = true;
+    score = 0;
+}
 
-  int i;
-  for (i = 0; i < MAX_EXPLO; i++) if (explo[i])
-  {
-    if (explo[i]->animationFinished == 1)
+static void         draw_message(const int sprite)
+{
+    jo_sprite_draw3D(sprite, 0, 0, Z_MESSAGE);
+}
+
+static void         draw_score(void)
+{
+    int             value = score;
+    int             i;
+
+    jo_sprite_draw3D2(score_sprite, SCORE_X - 48, SCORE_Y, Z_SCORE);
+    for (i = SCORE_DIGITS - 1; i >= 0; --i)
     {
-      free(explo[i]);
-      explo[i] = NULL;
+        jo_sprite_draw3D2(digit_sprite + value % 10, SCORE_X + i * 8, SCORE_Y, Z_SCORE);
+        value /= 10;
     }
-  }
-}
-
-void drawExplo()
-{
-  int i;
-  for (i = 0; i < MAX_EXPLO; i++) if (explo[i])
-  {
-    //draw_spritesheet(explo[i]->tex, explo[i]->pos, explo[i]->rect, explo[i]->rect, 2048, 128);
-    jo_sprite_draw3D(explo[i]->tex, explo[i]->pos.x, explo[i]->pos.y, 500);
-  }
-}
-
-void removeExplo(int i)
-{
-  if (explo[i])
-  {
-    free(explo[i]);
-    explo[i] = NULL;
-  }
 }
 
 /*
-Etc
+** Main loop: called once per frame
 */
 
-void updateLogic()
+static bool         update_splash(void)
 {
-  int i, e;
-  for (i = 0; i < MAX_BULLETS; i++) if (bullets[i])
-  {
-    for (e = 0; e < MAX_ENEMIES; e++) if (enemy[e]) {
-      if (bullets[i]->pos.x > enemy[e]->pos.x && bullets[i]->pos.x < enemy[e]->pos.x + enemy[e]->hitbox.w &&
-        bullets[i]->pos.y > enemy[e]->pos.y && bullets[i]->pos.y < enemy[e]->pos.y + enemy[e]->hitbox.h &&
-        enemy[e]->alive == 1)
-      {
-        enemy[e]->alive = 0;
-        addExplo(bullets[i]->pos.x - 32 / 2, bullets[i]->pos.y - 32 / 2);
-        removeBullet(i);
-        jo_audio_play_sound_on_channel(&explode1, 2);
-        score += 100;
-        dead_enemies++;
-        enemies_killed--;
-        //printf("BOOM!\n");
-        break;
-      }
-    }
-  }
-
-
-  int b;
-  for (b = 0; b < MAX_ENEMY_BULLETS; b++) if (enemy_bullets[b])
-  {
-    if (enemy_bullets[b]->pos.x > player.pos.x && enemy_bullets[b]->pos.x < player.pos.x + player.hitbox.w &&
-      enemy_bullets[b]->pos.y > player.pos.y && enemy_bullets[b]->pos.y < player.pos.y + player.hitbox.h &&
-      player.alive == 1)
-    {
-      player.alive = 0;
-      addExplo(player.pos.x - 32 / 2, player.pos.y - 32 / 2);
-      removeEnemyBullet(i);
-      jo_audio_play_sound_on_channel(&explode1, 2);
-      //printf("BOOM!\n");
-      break;
-    }
-  }
-
+    if (game_started)
+        return false;
+    if (++splash_timer < SPLASH_FRAMES)
+        return true;
+    jo_set_background_sprite(&space_img, 0, 0);
+    jo_free_img(&space_img);
+    /* Once only, and after the last file: reading a file stops the music */
+    jo_audio_play_cd_track(MUSIC_TRACK, MUSIC_TRACK, true);
+    game_started = true;
+    return false;
 }
 
-void reset()
+static void         game_loop(void)
 {
-	dead_enemies = 0;
-	gameover = 0;
-	score = 0;
-	memset(enemy, 0, sizeof(enemy));
-  for (int e = 0; e < MAX_ENEMIES; e++) if (enemy[e]) 
-    enemy[e]->currentFrame = 0.0f;
-	memset(bullets, 0, sizeof(bullets));
-	memset(enemy_bullets, 0, sizeof(enemy_bullets));
-	memset(explo, 0, sizeof(explo));
-	rowCount = 0;
-	itemCount = 0;
-	initEnemies();
-	p_move = 0;
-	player.alive = 1;
-}
+    if (update_splash())
+        return;
 
-void draw(void)
-{
-/*  curTime = time.second*1000; //(float)GetTime() / 1000;
-  Timestep = curTime - lastdelta;
-  lastdelta = curTime;
-  */
-  jo_datetime  time;
-  jo_getdate(&time);
+    if ((!player_alive || enemies_left <= 0) && jo_is_pad1_available() && jo_is_pad1_key_down(JO_KEY_START))
+        reset();
 
-  Timestep = (int)time.second;
+    update_explosions();
+    move_bullets(bullets, MAX_BULLETS, -BULLET_SPEED);
+    move_bullets(enemy_bullets, MAX_ENEMY_BULLETS, BULLET_SPEED);
+    update_enemies();
+    update_player();
+    check_bullets();
+    check_enemy_bullets();
 
-  gameSessionTime = Timestep;
-
-  //jo_printf(0, 0, "Timestep %d", time.second);
-
-  if (gameSessionTime >= 20.f)
-  {
-    start_game = 1;
-  }
-
-  if (start_game == 0) {
-      jo_sprite_draw3D(fmg_splash, 0, 0, 500);
-  }
-
-  if (start_game == 1)
-  {
-
-    //jo_printf(0, 1, "Game is active!");
-    //jo_printf(0, 1, "Dynamic memory usage: %d%%  ", jo_memory_usage_percent());
-    //jo_printf(0, 2, "Sprite memory usage: %d%%  ", jo_memory_fragmentation());
-
-    updateExplo();
-    updateBullet();
-    updateEnemyBullet();
-    updateEnemies();
-
-    if (player.alive == 1)
-      updatePlayer(); //player
-
-    updateLogic();
-
-    jo_sprite_draw3D(space_tex, 0, 0, 500);
-
-    drawExplo();
-    drawEnemies();
-    drawBullet();
-    drawEnemyBullet();
-
-    sprintf(textBuffer, "SCORE: % 05d", score);
-    jo_printf(90, 0, textBuffer); //createFont(fontTex, 16, textpos, textBuffer);
-
-    if(score >= 1000){
-      //jo_printf(16, 15, "YOU WIN!"); //createFont(fontTex, 32, ctextpos, "YOU WIN!");
-      //jo_printf(10, 18, "PRESS START TO RESTART");
-      jo_sprite_draw3D(ui_win_tex, 0, 0, 500);
-      gameover = 1;
-    }
-
-    if (player.alive == 1) {
-      //draw_sprite(player.tex, player.pos, player.hitbox);
-      jo_sprite_draw3D(player.tex, player.pos.x, player.pos.y, 500);
-    }
+    draw_explosions();
+    draw_enemies();
+    draw_bullets(bullets, MAX_BULLETS, bullet_sprite, Z_BULLET);
+    draw_bullets(enemy_bullets, MAX_ENEMY_BULLETS, enemy_bullet_sprite, Z_ENEMY_BULLET);
+    draw_score();
+    if (!player_alive)
+        draw_message(gameover_sprite);
     else
-    {
-      //jo_printf(15, 15,  "GAME OVER!"); //createFont(fontTex, 32, ctextpos, "GAME OVER!");
-      //jo_printf(10, 18, "PRESS START TO RESTART");
-      jo_sprite_draw3D(ui_gameover_tex, 0, 0, 500);
-      gameover = 1;
-    }
-
-    if (jo_is_pad1_key_down(JO_KEY_START) && gameover == 1) {
-      reset();
-    }
-  }
+        jo_sprite_draw3D2(player_sprite, jo_fixed2int(player_x), PLAYER_Y, Z_PLAYER);
+    if (enemies_left <= 0)
+        draw_message(win_sprite);
 }
 
-void jo_main(void) {
-
-  jo_core_init(JO_COLOR_Black);
-	preload_assets();
-
-  initEnemies();
-  initPlayer();
-
-  jo_core_add_callback(draw);
-  jo_core_add_callback(play_music);
-  jo_core_run();
-
-  return 0;
+void                jo_main(void)
+{
+    jo_core_init(JO_COLOR_Black);
+    load_assets();
+    reset();
+    jo_core_add_callback(game_loop);
+    jo_core_run();
 }
